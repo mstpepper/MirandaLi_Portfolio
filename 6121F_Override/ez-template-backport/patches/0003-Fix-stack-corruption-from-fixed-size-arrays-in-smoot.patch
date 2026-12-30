@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jess Zarchi <jackfz01@gmail.com>
+Date: Sun, 6 Sep 2026 17:45:27 -0700
+Subject: [PATCH 3/9] =?UTF-8?q?=F0=9F=90=9BFix=20stack=20corruption=20from?=
+ =?UTF-8?q?=20fixed-size=20arrays=20in=20smooth=5Fpath?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+smooth_path used fixed 500-row stack arrays (path, new_path) indexed
+by ipath.size() with no bounds check, so a path longer than ~250
+points wrote past the end of the arrays and corrupted the stack. The
+loop `i < ipath.size() - 2` also underflowed (size() is unsigned) when
+given fewer than 3 input points, causing out-of-bounds access.
+
+Replace the stack arrays with heap-allocated
+std::vector<std::array<double, 3>> sized to ipath.size(), and add an
+early return for inputs with fewer than 3 points so the loop bound
+never underflows. All existing path[i][j]/new_path[i][j] indexing and
+the algorithm itself are unchanged.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+(cherry picked from commit 8f7b0a796d0df4cde1ff095184534dfcacb394c0)
+---
+ src/EZ-Template/drive/purepursuit_math.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/EZ-Template/drive/purepursuit_math.cpp b/src/EZ-Template/drive/purepursuit_math.cpp
+index 60a34c0..53de835 100644
+--- a/src/EZ-Template/drive/purepursuit_math.cpp
++++ b/src/EZ-Template/drive/purepursuit_math.cpp
+@@ -4,6 +4,10 @@ License, v. 2.0. If a copy of the MPL was not distributed with this
+ file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+ 
++#include <array>
++#include <cmath>
++#include <vector>
++
+ #include "EZ-Template/api.hpp"
+ #include "EZ-Template/util.hpp"
+ 
+@@ -175,8 +179,10 @@ std::vector<odom> Drive::inject_points(std::vector<ez::odom> imovements) {
+ 
+ // Path smoothing based on https://medium.com/@jaems33/understanding-robot-motion-path-smoothing-5970c8363bc4
+ std::vector<odom> Drive::smooth_path(std::vector<odom> ipath, double weight_smooth, double weight_data, double tolerance) {
+-  double path[500][3];
+-  double new_path[500][3];
++  if (ipath.size() < 3) return ipath;
++
++  std::vector<std::array<double, 3>> path(ipath.size());
++  std::vector<std::array<double, 3>> new_path(ipath.size());
+   std::vector<bool> dont_touch;
+   int t = 0;
+   bool allow_injecting = false;

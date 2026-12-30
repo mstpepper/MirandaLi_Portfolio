@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: scratch <scratch@example.invalid>
+Date: Wed, 30 Dec 2026 05:20:31 +0000
+Subject: [PATCH] =?UTF-8?q?=F0=9F=90=9B=20Make=20drive=5Fimu=5Freset()=20r?=
+ =?UTF-8?q?espect=20the=20IMU=20scaler?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+drive_imu_reset() wrote new_heading straight to the IMU, but drive_imu_get() multiplies what
+it reads by the scaler from drive_imu_scaler_set(). With a scaler other than 1, setting a
+heading (drive_angle_set(), odom_theta_set(), odom_xyt_set()) read back as heading * scaler:
+270 with a scaler of 0.993 read back as 268.1. A heading of 0 was not affected.
+
+(backport of commit 3ce02a1e85bf on EZ-Robotics/EZ-Template dev)
+
+Backport note: upstream has a scaler for each IMU, v3.2.2 has one, so this is ported by hand.
+---
+ src/EZ-Template/drive/drive.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/EZ-Template/drive/drive.cpp b/src/EZ-Template/drive/drive.cpp
+index 3bb2fa5..da0210a 100644
+--- a/src/EZ-Template/drive/drive.cpp
++++ b/src/EZ-Template/drive/drive.cpp
+@@ -330,7 +330,8 @@ double Drive::drive_mA_left() { return left_motors.front().get_current_draw(); }
+ bool Drive::drive_current_left_over() { return left_motors.front().is_over_current(); }
+ 
+ void Drive::drive_imu_reset(double new_heading) {
+-  imu.set_rotation(new_heading);
++  // drive_imu_get() multiplies by the scaler, so divide by it here for new_heading to read back as itself
++  imu.set_rotation(IMU_SCALER != 0.0 ? new_heading / IMU_SCALER : new_heading);
+   angle_rad = util::to_rad(new_heading);
+   t_last = -angle_rad;
+ }
+-- 
+2.43.0
+

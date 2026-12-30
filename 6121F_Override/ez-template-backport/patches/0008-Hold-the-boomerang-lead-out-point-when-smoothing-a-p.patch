@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jess Zarchi <jackfz01@gmail.com>
+Date: Fri, 13 Nov 2026 19:55:19 -0800
+Subject: [PATCH 8/9] =?UTF-8?q?=F0=9F=90=9B=20Hold=20the=20boomerang=20lea?=
+ =?UTF-8?q?d-out=20point=20when=20smoothing=20a=20path?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+For a boomerang target, inject_points() adds a lead-out point one look
+ahead past the target along its heading. smooth_path() holds the points
+after a boomerang target, but its counter stopped one point short of the
+lead-out whenever the look ahead is a whole number of spacings. So
+smoothing pulled the lead-out toward the next waypoint, and the robot
+left the target off the heading the team asked for.
+
+Hold through the lead-out by changing the counter's comparison from >=
+to >.
+
+Closes #619
+
+Fixes: f6f8eed7189e ("Fixed tracking inconsistencies #177")
+Assisted-by: Claude Code
+(cherry picked from commit 8200b084c85695eee37bb55abac7beec57b82a71)
+
+Backport note: source change only; the host test needs the upstream test harness.
+---
+ src/EZ-Template/drive/purepursuit_math.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/EZ-Template/drive/purepursuit_math.cpp b/src/EZ-Template/drive/purepursuit_math.cpp
+index e5f5916..5fee372 100644
+--- a/src/EZ-Template/drive/purepursuit_math.cpp
++++ b/src/EZ-Template/drive/purepursuit_math.cpp
+@@ -214,7 +214,7 @@ std::vector<odom> Drive::smooth_path(std::vector<odom> ipath, double weight_smoo
+     if (boomerang_after_not_done) {
+       t++;
+       dont_touch_this_point = true;
+-      if (t >= odom_look_ahead_get() / SPACING) {
++      if (t > odom_look_ahead_get() / SPACING) {
+         t = 0;
+         boomerang_after_not_done = false;
+       }

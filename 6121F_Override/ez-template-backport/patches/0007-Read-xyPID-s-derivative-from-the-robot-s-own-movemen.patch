@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: scratch <scratch@example.invalid>
+Date: Sat, 14 Nov 2026 22:34:44 +0000
+Subject: [PATCH 7/9] =?UTF-8?q?=F0=9F=90=9B=20Read=20xyPID's=20derivative?=
+ =?UTF-8?q?=20from=20the=20robot's=20own=20movement,=20so=20odom=20motions?=
+ =?UTF-8?q?=20no=20longer=20depend=20on=20where=20the=20robot=20is=20on=20?=
+ =?UTF-8?q?the=20field=20(#555)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+xyPID's sensor, the number its derivative is taken from, was built in ez_tracking_task()
+from the projection of the robot's whole field position onto the line toward the point to
+face. When that line turns (a new motion, a pure pursuit index change, a boomerang carrot
+moving) the projection swings, and the derivative read the swing as the robot moving. Its
+change also went through fabs(), so the derivative could only ever say "moving toward the
+target".
+
+The sensor now moves by how much the robot's own movement changed xyPID's error on that
+pass, measured at this pass's pose and last pass's pose against this pass's target.
+past_target is gone: the error is signed from is_past_target() directly.
+
+(hand-ported from commit 18ab571fb0d0 on EZ-Robotics/EZ-Template dev)
+
+Backport note: v3.2.2 has no custom tracking function, tracking_prime() or drive_mutex, so
+the parts of the upstream change that handle those are left out, along with
+was_odom_just_set. While the tracking task takes its early return (odom off or IMU not
+calibrated) nothing is measured, and the first pass after it resumes is not counted as
+movement: v3.2.2 adds everything the sensors accumulated to the pose on that pass, where
+upstream's tracking_prime() avoids the jump. Source change only; no host tests.
+---
+ include/EZ-Template/drive/drive.hpp           | 10 ++++---
+ src/EZ-Template/drive/pid_tasks.cpp           | 22 +++++++++++----
+ .../drive/set_pid/set_drive_pid.cpp           |  1 -
+ .../drive/set_pid/set_odom_pid.cpp            |  3 --
+ src/EZ-Template/drive/tracking.cpp            | 28 +++++++++++++------
+ 5 files changed, 42 insertions(+), 22 deletions(-)
+
+diff --git a/include/EZ-Template/drive/drive.hpp b/include/EZ-Template/drive/drive.hpp
+index 94d1cb5..819a390 100644
+--- a/include/EZ-Template/drive/drive.hpp
++++ b/include/EZ-Template/drive/drive.hpp
+@@ -3465,7 +3465,6 @@ class Drive {
+   bool theta_flipped = false;
+   double flip_angle_target(double target);
+   double odom_imu_start = 0.0;
+-  int past_target = 0;
+   double SPACING = 0.5;
+   double LOOK_AHEAD = 7.0;
+   double dlead = 0.5;
+@@ -3476,11 +3475,14 @@ class Drive {
+   pose l_pose{0.0, 0.0, 0.0};
+   pose r_pose{0.0, 0.0, 0.0};
+   pose central_pose{0.0, 0.0, 0.0};
+-  double xy_current_fake = 0.0;
+-  double xy_last_fake = 0.0;
++  // xyPID's "sensor" (new_current_fake) and how much it moved on the last pass (xy_delta_fake).  It moves by how much
++  // the robot's own movement changed xyPID's error on that pass (ptp_task()), so xyPID's derivative is the robot's real
++  // speed toward its target, wherever on the field the robot is.
+   double xy_delta_fake = 0.0;
+   double new_current_fake = 0.0;
+-  bool was_odom_just_set = false;
++  pose xy_last_pose{0.0, 0.0, 0.0};   // odom pose at the end of the last tracking pass
++  pose xy_pose_delta{0.0, 0.0, 0.0};  // how far odom moved over the last tracking pass, not counting pose sets
++  bool xy_last_pose_valid = false;    // false until a tracking pass has run, while tracking is off, and after a non-finite pose
+   std::pair<float, float> decide_vert_sensor(ez::tracking_wheel* tracker, bool is_tracker_enabled, float ime = 0.0, float ime_track = 0.0);
+   pose solve_xy_vert(float p_track_width, float current_t, float delta_vert, float delta_t);
+   pose solve_xy_horiz(float p_track_width, float current_t, float delta_horiz, float delta_t);
+diff --git a/src/EZ-Template/drive/pid_tasks.cpp b/src/EZ-Template/drive/pid_tasks.cpp
+index ac962e2..8d73eaf 100644
+--- a/src/EZ-Template/drive/pid_tasks.cpp
++++ b/src/EZ-Template/drive/pid_tasks.cpp
+@@ -165,13 +165,25 @@ void Drive::ptp_task() {
+   double max_slew_out = fmax(slew_left.output(), slew_right.output());
+ 
+   // Decide if we've past the target or not
+-  double temp_target = is_past_target(odom_target, odom_pose_get());        // Use this instead of distance formula to fix impossible movements
+-  int dir = (current_drive_direction == REV ? -1 : 1);                      // If we're going backwards, add a -1
+-  int flipped = util::sgn(temp_target) != util::sgn(past_target) ? -1 : 1;  // Check if we've flipped directions to what we started
++  double temp_target = is_past_target(odom_target, odom_pose_get());  // Use this instead of distance formula to fix impossible movements
++  int dir = (current_drive_direction == REV ? -1 : 1);                // If we're going backwards, add a -1
++
++  // xyPID's error is the distance left to the target, negative once the robot is past it.  is_past_target() is that
++  // distance with the sign flipped, forwards or backwards: a motion always starts short of its target, so what it
++  // returns starts negative and only goes positive once the robot has passed the target.
++  //
++  // xyPID's sensor moves by how much the robot's own movement this pass changed that error: it is measured at this
++  // pass's pose and at last pass's pose, both against this pass's target.  A target that moved (the next pure
++  // pursuit point, a boomerang carrot, a new motion) is not movement and never shows up here, and neither does where
++  // the robot is on the field.  So xyPID's derivative is the robot's real speed toward the target.
++  auto xy_error_at = [&](double past) { return -dir * past; };
++  pose last_pose = {odom_x_get() - xy_pose_delta.x, odom_y_get() - xy_pose_delta.y, odom_theta_get()};
++  xy_delta_fake = -(xy_error_at(temp_target) - xy_error_at(is_past_target(odom_target, last_pose)));
++  if (!std::isfinite(xy_delta_fake)) xy_delta_fake = 0.0;  // a non-finite pose must not poison the sensor for good
+ 
+   // Compute xy PID
+-  new_current_fake += xy_delta_fake * ((dir * flipped));  // Create a "current sensor value" for the PID to calculate off of
+-  xyPID.compute_error(fabs(temp_target) * dir * flipped, new_current_fake);
++  new_current_fake += xy_delta_fake;
++  xyPID.compute_error(xy_error_at(temp_target), new_current_fake);
+ 
+   // Compute angle
+   pose ptf = point_to_face[!ptf1_running];
+diff --git a/src/EZ-Template/drive/set_pid/set_drive_pid.cpp b/src/EZ-Template/drive/set_pid/set_drive_pid.cpp
+index 1679eec..86391f1 100644
+--- a/src/EZ-Template/drive/set_pid/set_drive_pid.cpp
++++ b/src/EZ-Template/drive/set_pid/set_drive_pid.cpp
+@@ -55,7 +55,6 @@ void Drive::drive_angle_set(double angle) {
+   central_pose.theta = angle;
+   l_pose.theta = angle;
+   r_pose.theta = angle;
+-  was_odom_just_set = true;
+ }
+ void Drive::drive_angle_set(okapi::QAngle p_angle) {
+   double angle = p_angle.convert(okapi::degree);  // Convert okapi unit to degree
+diff --git a/src/EZ-Template/drive/set_pid/set_odom_pid.cpp b/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
+index 4b0a0d5..849832d 100644
+--- a/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
++++ b/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
+@@ -508,9 +508,6 @@ void Drive::raw_pid_odom_ptp_set(odom imovement, bool slew_on, bool is_boomerang
+     angle_const = odom_angularPID.constants_get();
+   current_a_odomPID.constants_set(angle_const.kp, angle_const.ki, angle_const.kd, angle_const.start_i);
+ 
+-  // Get the starting point for if we're positive or negative.  This is used to find if we've past target
+-  past_target = util::sgn(is_past_target(odom_target, odom_pose_get()));
+-
+   slew_min_when_it_enabled = pid_speed_max_get();
+ 
+   // This is used for wait_until
+diff --git a/src/EZ-Template/drive/tracking.cpp b/src/EZ-Template/drive/tracking.cpp
+index c5ed77f..96003fb 100644
+--- a/src/EZ-Template/drive/tracking.cpp
++++ b/src/EZ-Template/drive/tracking.cpp
+@@ -16,7 +16,7 @@ void Drive::odom_x_set(double x) {
+   l_pose.x = x;
+   r_pose.x = x;
+   central_pose.x = x;
+-  was_odom_just_set = true;
++  xy_last_pose.x = x;  // a pose set is not movement, see ez_tracking_task()
+ }
+ void Drive::odom_x_set(okapi::QLength p_x) { odom_x_set(p_x.convert(okapi::inch)); }
+ void Drive::odom_y_set(double y) {
+@@ -24,7 +24,7 @@ void Drive::odom_y_set(double y) {
+   l_pose.y = y;
+   r_pose.y = y;
+   central_pose.y = y;
+-  was_odom_just_set = true;
++  xy_last_pose.y = y;  // a pose set is not movement, see ez_tracking_task()
+ }
+ void Drive::odom_y_set(okapi::QLength p_y) { odom_y_set(p_y.convert(okapi::inch)); }
+ void Drive::odom_theta_set(double a) { drive_angle_set(a); }
+@@ -135,6 +135,11 @@ void Drive::ez_tracking_task() {
+     t_last = 0.0;
+     l_last = 0.0;
+     r_last = 0.0;
++
++    // Nothing is tracked while odom is off.  The first pass after it comes back adds everything the sensors
++    // accumulated in the meantime to the pose in one go, and that is not movement: start measuring from the pass after.
++    xy_last_pose_valid = false;
++    xy_pose_delta = {0.0, 0.0, 0.0};
+     return;
+   }
+ 
+@@ -225,14 +230,19 @@ void Drive::ez_tracking_task() {
+ 
+   odom_current.theta = drive_imu_get();
+ 
+-  // This is used for PID as a "current" sensor value
+-  // what this value actually is doesn't matter, it just needs to move with the correct sign
+-  xy_current_fake = fabs(is_past_target({0.0, 0.0}, odom_pose_get()));
+-  if (!was_odom_just_set)
+-    xy_delta_fake = fabs(xy_current_fake - xy_last_fake);
++  // How far the robot moved this pass, from its own pose.  ptp_task() turns this into xyPID's sensor.
++  // odom_x_set() and odom_y_set() move xy_last_pose along with the pose, so a pose set (odom_xyt_set(), a
++  // relocalization every pass, ...) never counts as movement, while what the robot really moved since then still does.
++  // A heading set changes no x or y, so the same holds for drive_angle_set().
++  pose now = odom_pose_get();
++  bool finite = std::isfinite(now.x) && std::isfinite(now.y) && std::isfinite(now.theta);
++  if (!xy_last_pose_valid || !finite)
++    xy_pose_delta = {0.0, 0.0, 0.0};
+   else
+-    was_odom_just_set = false;
+-  xy_last_fake = xy_current_fake;
++    xy_pose_delta = {now.x - xy_last_pose.x, now.y - xy_last_pose.y, 0.0};
++  if (!std::isfinite(xy_pose_delta.x) || !std::isfinite(xy_pose_delta.y)) xy_pose_delta = {0.0, 0.0, 0.0};
++  xy_last_pose = now;
++  xy_last_pose_valid = finite;
+ 
+   // printf("odom_ime_track_width_left %f   l_ %f   r_ %f   t_current %f\n", odom_ime_track_width_left, r_, t_, t_current);
+ 

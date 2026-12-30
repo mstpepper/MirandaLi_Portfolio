@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jess <jess@roboticsisez.com>
+Date: Mon, 21 Sep 2026 21:14:39 -0700
+Subject: [PATCH 6/9] =?UTF-8?q?=F0=9F=90=9B=20Stop=20odom=20moves=20spinni?=
+ =?UTF-8?q?ng=20when=20the=20point=20is=20behind=20the=20robot=20(#497)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An odom move steers with the difference between the bearing to its point and the robot's heading. The bearing was resolved against the heading the robot had when the move started, then subtracted from the heading it has now without wrapping. The bearing changes as the robot moves, and when it crosses the edge of the start heading's +/-180 range the resolved target steps by a full turn in one pass. The robot reverses its turn, and does it again each time it crosses, so it never gets to the point. A turn to a point does the same when the tracking center is off the pivot.
+
+With the shortest behavior, ptp_task() and the turn to point branch of turn_pid_task() now resolve the bearing against the robot's current heading, so the error stays the short way round. cw, ccw and longest still resolve against the start heading: they choose a direction on purpose and rely on an error of more than half a turn.
+
+New host tests drive a small kinematic model of the robot through odom moves to a point behind it, a reverse move to a point in front, a start facing 179 degrees, and a turn to a point with the tracking center off the pivot. They also check that straight moves, a path that doubles back, and the cw/ccw/longest directions are unchanged.
+
+Co-authored-by: Claude Sonnet 5 <noreply@anthropic.com>
+(cherry picked from commit 6382e1a5a415b64ecfcadddbd8e3b0b12f402dd3)
+
+Backport note: source change only; the host tests need the upstream test harness.
+---
+ src/EZ-Template/drive/pid_tasks.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/EZ-Template/drive/pid_tasks.cpp b/src/EZ-Template/drive/pid_tasks.cpp
+index 499a7f7..ac962e2 100644
+--- a/src/EZ-Template/drive/pid_tasks.cpp
++++ b/src/EZ-Template/drive/pid_tasks.cpp
+@@ -98,7 +98,9 @@ void Drive::turn_pid_task() {
+   // Compute PID if we're turning to point
+   else {
+     double a_target = util::absolute_angle_to_point(point_to_face[!ptf1_running], odom_pose_get());  // Calculate the point for angle to face
+-    a_target = new_turn_target_compute(a_target, odom_imu_start, current_angle_behavior);
++    // The tracking center is usually off the pivot, so the bearing drifts during the turn. See ptp_task().
++    double resolve_from = current_angle_behavior == shortest ? odom_theta_get() : odom_imu_start;
++    a_target = new_turn_target_compute(a_target, resolve_from, current_angle_behavior);
+     double error = a_target - odom_theta_get();
+     turnPID.compute_error(error, odom_theta_get());
+   }
+@@ -174,7 +176,11 @@ void Drive::ptp_task() {
+   // Compute angle
+   pose ptf = point_to_face[!ptf1_running];
+   double a_target = util::absolute_angle_to_point(ptf, odom_pose_get());  // Calculate the point for angle to face
+-  a_target = new_turn_target_compute(a_target, odom_imu_start, current_angle_behavior);
++  // cw, ccw and longest pick their direction from where the motion started, so the error keeps that size.
++  // Shortest has to follow the robot instead: the bearing changes as the robot moves, and measured from a
++  // fixed start heading it steps by a full turn when it crosses the edge of that heading's +/-180 range.
++  double resolve_from = current_angle_behavior == shortest ? odom_theta_get() : odom_imu_start;
++  a_target = new_turn_target_compute(a_target, resolve_from, current_angle_behavior);
+   double wrapped_a_target = a_target - odom_theta_get();
+   current_a_odomPID.compute_error(wrapped_a_target, odom_theta_get());
+   // printf("shortest_a_target: %.2f      error: %.2f\n", a_target, wrapped_a_target);

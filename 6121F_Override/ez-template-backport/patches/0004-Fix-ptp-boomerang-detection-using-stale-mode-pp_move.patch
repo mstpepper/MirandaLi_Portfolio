@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jess Zarchi <jackfz01@gmail.com>
+Date: Sun, 6 Sep 2026 20:43:18 -0700
+Subject: [PATCH 4/9] =?UTF-8?q?=F0=9F=90=9BFix=20ptp=20boomerang=20detecti?=
+ =?UTF-8?q?on=20using=20stale=20mode/pp=5Fmovements=20and=20final=20headin?=
+ =?UTF-8?q?g=20after=20boomerang?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+raw_pid_odom_ptp_set() decided whether a segment was a boomerang by reading
+mode and pp_movements[pp_index], which are still the PREVIOUS motion's values
+when called from pid_odom_ptp_set() (mode is only updated at the end of the
+setter). A point-to-point immediately after a path that ended on a boomerang
+would run with the boomerang angular constants instead of the normal odom
+angular constants.
+
+Threaded an explicit is_boomerang parameter through raw_pid_odom_ptp_set()
+instead of inferring it from mode/pp_movements, with each caller passing its
+own known boomerang-ness: pid_odom_ptp_set -> false, raw_pid_odom_pp_set ->
+pp_movements[0].target.theta != ANGLE_NOT_SET, pp_task()'s advance-to-next-point
+call -> pp_movements[pp_index].target.theta != ANGLE_NOT_SET, boomerang_task()
+-> true.
+
+Also, after a boomerang the stored headingPID target is the angle to the last
+carrot point, not the theta the caller asked for, so a following pid_drive_set
+or relative turn built on an approximation instead of the actual final heading.
+pid_wait() and pid_wait_quick() now reset headingPID's target to
+odom_target_start.theta (already internal-frame, already the final heading for
+both forward and reverse boomerangs) once the POINT_TO_POINT/PURE_PURSUIT wait
+completes, under drive_mutex.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+(cherry picked from commit c2c68d81155299f0b726bfef5df995934691039c)
+
+Backport note: v3.2.2 has no drive_mutex (it came with the later task/setter race fix),
+so the heading target is stored without a lock, the same way every v3.2.2 setter writes
+it. Folded in the two upstream follow-ups to this change, 6d8cd9c (#412) and f719547:
+the stored heading is resolved to the equivalent angle nearest the IMU, through one
+helper, odom_heading_target_resolve().
+---
+ include/EZ-Template/drive/drive.hpp            |  3 ++-
+ src/EZ-Template/drive/exit_conditions.cpp      | 10 ++++++++++
+ src/EZ-Template/drive/pid_tasks.cpp            |  4 ++--
+ src/EZ-Template/drive/set_pid/set_odom_pid.cpp | 10 ++++------
+ 4 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/include/EZ-Template/drive/drive.hpp b/include/EZ-Template/drive/drive.hpp
+index c64494a..94d1cb5 100644
+--- a/include/EZ-Template/drive/drive.hpp
++++ b/include/EZ-Template/drive/drive.hpp
+@@ -3432,13 +3432,14 @@ class Drive {
+   void raw_pid_odom_pp_set(std::vector<odom> imovements, bool slew_on);
+   bool ptf1_running = false;
+   std::vector<pose> find_point_to_face(pose current, pose target, drive_directions dir, bool set_global);
+-  void raw_pid_odom_ptp_set(odom imovement, bool slew_on);
++  void raw_pid_odom_ptp_set(odom imovement, bool slew_on, bool is_boomerang);
+   std::vector<odom> inject_points(std::vector<odom> imovements);
+   std::vector<pose> point_to_face = {{0, 0, 0}, {0, 0, 0}};
+   double turn_is_toleranced(double target, double current, double input, double longest, double shortest);
+   double turn_short(double target, double current, bool print = false);
+   double turn_long(double target, double current, bool print = false);
+   double new_turn_target_compute(double target, double current, ez::e_angle_behavior behavior);
++  void odom_heading_target_resolve();
+   double turn_left(double target, double current, bool print = false);
+   double turn_right(double target, double current, bool print = false);
+   bool imu_calibration_complete = false;
+diff --git a/src/EZ-Template/drive/exit_conditions.cpp b/src/EZ-Template/drive/exit_conditions.cpp
+index 159dc68..3867d11 100644
+--- a/src/EZ-Template/drive/exit_conditions.cpp
++++ b/src/EZ-Template/drive/exit_conditions.cpp
+@@ -155,6 +155,8 @@ void Drive::pid_wait() {
+     if (xy_exit == mA_EXIT || xy_exit == VELOCITY_EXIT || a_exit == mA_EXIT || a_exit == VELOCITY_EXIT) {
+       interfered = true;
+     }
++
++    odom_heading_target_resolve();
+   }
+ 
+   // Turn Exit
+@@ -427,13 +429,21 @@ void Drive::pid_wait_until_index(int index) {
+   pid_wait_until_point(target);
+ }
+ 
++// An odom motion with a final heading leaves headingPID aimed at the equivalent angle nearest the IMU.  The raw target can be a full turn
++// away from it (IMU at 270, target -90), which the next drive or relative turn would read as a 360 degree error.
++void Drive::odom_heading_target_resolve() {
++  if (odom_target_start.theta != ANGLE_NOT_SET) headingPID.target_set(new_turn_target_compute(odom_target_start.theta, drive_imu_get(), shortest));
++}
++
+ // Pid wait, but quickly :)
+ void Drive::pid_wait_quick() {
+   if (mode == PURE_PURSUIT) {
+     pid_wait_until_index(injected_pp_index.size() - 2);
++    odom_heading_target_resolve();
+     return;
+   } else if (mode == POINT_TO_POINT) {
+     pid_wait_until_point(odom_target_start);
++    odom_heading_target_resolve();
+     return;
+   } else if (!(mode == DRIVE || mode == TURN || mode == SWING || mode == TURN_TO_POINT)) {
+     printf("Not in a valid drive mode!\n");
+diff --git a/src/EZ-Template/drive/pid_tasks.cpp b/src/EZ-Template/drive/pid_tasks.cpp
+index f2a888a..499a7f7 100644
+--- a/src/EZ-Template/drive/pid_tasks.cpp
++++ b/src/EZ-Template/drive/pid_tasks.cpp
+@@ -245,7 +245,7 @@ void Drive::boomerang_task() {
+ 
+   if (odom_target.x != temp.x || odom_target.y != temp.y) {
+     bool slew_on = slew_left.enabled() || slew_right.enabled() ? true : false;
+-    raw_pid_odom_ptp_set({temp, pp_movements[target_index].drive_direction, pp_movements[target_index].max_xy_speed}, slew_on);
++    raw_pid_odom_ptp_set({temp, pp_movements[target_index].drive_direction, pp_movements[target_index].max_xy_speed}, slew_on, true);
+   }
+ 
+   // printf("cur(%.2f, %.2f, %.2f)   tar(%.2f, %.2f, %.2f)   h %.2f  \n", odom_x_get(), odom_y_get(), odom_theta_get(), temp.x, temp.y, temp.theta, h);
+@@ -259,7 +259,7 @@ void Drive::pp_task() {
+       pp_index = pp_index >= pp_movements.size() - 1 ? pp_index : pp_index + 1;
+       bool slew_on = slew_left.enabled() || slew_right.enabled() ? true : false;
+       if (!current_slew_on) slew_on = false;
+-      raw_pid_odom_ptp_set(pp_movements[pp_index], slew_on);
++      raw_pid_odom_ptp_set(pp_movements[pp_index], slew_on, pp_movements[pp_index].target.theta != ANGLE_NOT_SET);
+     }
+   }
+ 
+diff --git a/src/EZ-Template/drive/set_pid/set_odom_pid.cpp b/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
+index 390ce8d..4b0a0d5 100644
+--- a/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
++++ b/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
+@@ -378,7 +378,7 @@ void Drive::pid_odom_ptp_set(odom imovement, bool slew_on) {
+   current_slew_on = slew_on;
+   slew_min_when_it_enabled = 0;
+   slew_will_enable_later = false;
+-  raw_pid_odom_ptp_set(imovement, slew_on);
++  raw_pid_odom_ptp_set(imovement, slew_on, false);
+ 
+   // Initialize slew
+   int dir = current_drive_direction == REV ? -1 : 1;  // If we're going backwards, add a -1
+@@ -410,7 +410,7 @@ void Drive::raw_pid_odom_pp_set(std::vector<odom> imovements, bool slew_on) {
+   l_start = drive_sensor_left();
+   r_start = drive_sensor_right();
+ 
+-  raw_pid_odom_ptp_set(pp_movements[pp_index], slew_on);
++  raw_pid_odom_ptp_set(pp_movements[pp_index], slew_on, pp_movements[0].target.theta != ANGLE_NOT_SET);
+ 
+   // Initialize slew
+   int dir = current_drive_direction == REV ? -1 : 1;  // If we're going backwards, add a -1
+@@ -424,7 +424,7 @@ void Drive::raw_pid_odom_pp_set(std::vector<odom> imovements, bool slew_on) {
+ /////
+ // Base point to point
+ /////
+-void Drive::raw_pid_odom_ptp_set(odom imovement, bool slew_on) {
++void Drive::raw_pid_odom_ptp_set(odom imovement, bool slew_on, bool is_boomerang) {
+   // Update current drive/turn behavior
+   current_drive_direction = imovement.drive_direction;
+ 
+@@ -491,9 +491,7 @@ void Drive::raw_pid_odom_ptp_set(odom imovement, bool slew_on) {
+     slew_right.constants_set(slew_consts.distance_to_travel, slew_min);
+   }
+ 
+-  bool is_current_boomerang = false;
+-  if (mode == PURE_PURSUIT)
+-    is_current_boomerang = pp_movements[pp_index].target.theta != ANGLE_NOT_SET ? true : false;
++  bool is_current_boomerang = is_boomerang;
+   if (print_toggle && !was_last_pp_mode_boomerang) {
+     if (mode == PURE_PURSUIT)
+       printf(" ");

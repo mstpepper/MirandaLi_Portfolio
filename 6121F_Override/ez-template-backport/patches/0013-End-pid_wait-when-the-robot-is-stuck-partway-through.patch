@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: scratch <scratch@example.invalid>
+Date: Wed, 30 Dec 2026 05:43:50 +0000
+Subject: [PATCH] =?UTF-8?q?=F0=9F=90=9B=20End=20pid=5Fwait()=20when=20the?=
+ =?UTF-8?q?=20robot=20is=20stuck=20partway=20through=20a=20path?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Not from upstream.  On a path (every pid_odom_set(), one point included)
+pid_wait() only ended early when the xy and angle exits were both mA or
+velocity.  The angle exit is kept once it happens, so if the heading was
+right when the robot got stuck it stayed a small or big exit and the wait
+never returned.
+
+The wait now also ends once the robot has stayed within half an inch and
+2 degrees for twice the velocity exit time, and sets interfered.  A robot
+that moves again before that is not affected.
+
+Upstream fixed part of this in bf9d7e5 by restarting the angle exit on
+every point.  That also changes what happens after a short bump, and
+still leaves some waits that never return, so it is not used here.
+---
+ src/EZ-Template/drive/exit_conditions.cpp | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/EZ-Template/drive/exit_conditions.cpp b/src/EZ-Template/drive/exit_conditions.cpp
+index ab6dfbd..7a8ec68 100644
+--- a/src/EZ-Template/drive/exit_conditions.cpp
++++ b/src/EZ-Template/drive/exit_conditions.cpp
+@@ -127,7 +127,24 @@ void Drive::pid_wait() {
+ 
+     // Wait until pure pursuit is on the last point, then continue as normal
+     if (mode == PURE_PURSUIT) {
++      // A robot blocked partway through a path may never exit below: once the angle exit is a small or big exit, it can't
++      // turn into the mA or velocity exit the check needs.  So the wait also ends once the robot has stayed within half an
++      // inch and 2 degrees for twice the velocity exit time.  A shorter stop, like a bump, changes nothing.
++      pose stopped_at = odom_pose_get();
++      int stopped = 0;
++      int stopped_max = 2 * (xyPID.exit.velocity_exit_time != 0 ? xyPID.exit.velocity_exit_time : xyPID.exit.mA_timeout);
+       while (pp_index != pp_movements.size() - 1) {
++        pose now = odom_pose_get();
++        stopped += util::DELAY_TIME;
++        if (util::distance_to_point(now, stopped_at) > 0.5 || std::fabs(now.theta - stopped_at.theta) > 2.0) {
++          stopped_at = now;
++          stopped = 0;
++        }
++        if (stopped_max != 0 && stopped > stopped_max) {
++          xy_exit = a_exit = VELOCITY_EXIT;
++          break;
++        }
++
+         xyPID.velocity_sensor_secondary_set(drive_imu_accel_get());
+         current_a_odomPID.velocity_sensor_secondary_set(drive_imu_accel_get());
+         xy_exit = xy_exit != RUNNING ? xy_exit : xyPID.exit_condition({left_motors[0], right_motors[0]});
+-- 
+2.43.0
+

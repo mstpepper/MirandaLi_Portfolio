@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jess Zarchi <jackfz01@gmail.com>
+Date: Sun, 6 Sep 2026 17:55:03 -0700
+Subject: [PATCH 1/9] =?UTF-8?q?=F0=9F=90=9BFix=20invalid=20end()=20derefer?=
+ =?UTF-8?q?ence=20and=20stale=20l=5Fstart/r=5Fstart=20in=20raw=5Fpid=5Fodo?=
+ =?UTF-8?q?m=5Fpp=5Fset?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+pp_movements.end()->target dereferenced the one-past-the-last iterator,
+which is undefined behavior; changed to pp_movements.back().target.
+Also, l_start/r_start were assigned after raw_pid_odom_ptp_set() ran,
+but that function reads them to compute the first segment's PID
+targets, so the first pure-pursuit segment used the previous motion's
+stale sensor start values. Moved the l_start/r_start assignment before
+the raw_pid_odom_ptp_set() call so the first segment's PID targets are
+computed from the correct starting sensor position.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+(cherry picked from commit 97197b39b7db33216e7abbf247fc456880b3dc30)
+---
+ src/EZ-Template/drive/set_pid/set_odom_pid.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/EZ-Template/drive/set_pid/set_odom_pid.cpp b/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
+index 10a002a..1fb15b5 100644
+--- a/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
++++ b/src/EZ-Template/drive/set_pid/set_odom_pid.cpp
+@@ -376,15 +376,15 @@ void Drive::raw_pid_odom_pp_set(std::vector<odom> imovements, bool slew_on) {
+   // Set new target
+   pp_movements = imovements;
+ 
+-  raw_pid_odom_ptp_set(pp_movements[pp_index], slew_on);
+-
+   // This is used for wait_until and slew
+   l_start = drive_sensor_left();
+   r_start = drive_sensor_right();
+ 
++  raw_pid_odom_ptp_set(pp_movements[pp_index], slew_on);
++
+   // Initialize slew
+   int dir = current_drive_direction == REV ? -1 : 1;  // If we're going backwards, add a -1
+-  double dist_to_target = util::distance_to_point(pp_movements.end()->target, odom_pose_get()) * dir;
++  double dist_to_target = util::distance_to_point(pp_movements.back().target, odom_pose_get()) * dir;
+   slew_left.initialize(slew_on, max_speed, dist_to_target + l_start, l_start);
+   slew_right.initialize(slew_on, max_speed, dist_to_target + r_start, r_start);
+ 

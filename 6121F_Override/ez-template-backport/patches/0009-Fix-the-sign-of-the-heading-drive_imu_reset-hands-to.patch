@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: scratch <scratch@example.invalid>
+Date: Sun, 15 Nov 2026 03:34:08 +0000
+Subject: [PATCH 9/9] =?UTF-8?q?=F0=9F=90=9B=20Fix=20the=20sign=20of=20the?=
+ =?UTF-8?q?=20heading=20drive=5Fimu=5Freset()=20hands=20to=20odom=20tracki?=
+ =?UTF-8?q?ng?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+drive_imu_reset() wrote t_last as +angle_rad while ez_tracking_task() uses
+-to_rad(drive_imu_get()) everywhere else, so setting a heading (drive_angle_set(),
+odom_theta_set(), odom_xyt_set()) made the next tracking pass see the robot turn by twice
+that heading. A tracking wheel that is offset from the centre turns that into a position
+jump of up to twice its offset. Headings of 0 and 180 degrees were not affected.
+
+(partial backport of commit ee10529b0c93 on EZ-Robotics/EZ-Template dev)
+
+Backport note: only the sign fix is taken. The rest of the upstream commit adds
+tracking_prime(), which sets the "last" sensor values to the current readings in
+drive_sensor_reset() and while tracking is off, instead of to zero. That changes what
+happens right after the sensors are reset at the start of every autonomous run, and it has
+not been tried on a robot with v3.2.2, so it is left out.
+---
+ src/EZ-Template/drive/drive.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/EZ-Template/drive/drive.cpp b/src/EZ-Template/drive/drive.cpp
+index 0c659d4..3bb2fa5 100644
+--- a/src/EZ-Template/drive/drive.cpp
++++ b/src/EZ-Template/drive/drive.cpp
+@@ -332,7 +332,7 @@ bool Drive::drive_current_left_over() { return left_motors.front().is_over_curre
+ void Drive::drive_imu_reset(double new_heading) {
+   imu.set_rotation(new_heading);
+   angle_rad = util::to_rad(new_heading);
+-  t_last = angle_rad;
++  t_last = -angle_rad;
+ }
+ double Drive::drive_imu_get() { return imu.get_rotation() * IMU_SCALER; }
+ double Drive::drive_imu_accel_get() { return imu.get_accel().x + imu.get_accel().y; }

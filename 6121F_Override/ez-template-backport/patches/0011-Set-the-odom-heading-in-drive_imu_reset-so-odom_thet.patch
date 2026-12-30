@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: scratch <scratch@example.invalid>
+Date: Wed, 30 Dec 2026 05:28:19 +0000
+Subject: [PATCH 11/12] =?UTF-8?q?=F0=9F=90=9B=20Set=20the=20odom=20heading?=
+ =?UTF-8?q?=20in=20drive=5Fimu=5Freset(),=20so=20odom=5Ftheta=5Fget()=20is?=
+ =?UTF-8?q?=20not=20stale?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Setting a heading (drive_imu_reset(), drive_angle_set(), odom_theta_set(), odom_xyt_set())
+updated the IMU but not the heading odom_theta_get() returns, which was only refreshed on the
+next tracking pass. Every odom motion seeds its angle PID from odom_theta_get(), so one started
+right after a heading was set saw a big turn that never happened and kicked the motors for one
+pass. Nothing changes when the robot already was at the heading that is set.
+
+(backport of commits 6ad3b59 and 190734b on EZ-Robotics/EZ-Template dev)
+
+Backport note: v3.2.2 has no last_good_angle or drive_mutex, the lines ported don't need them.
+---
+ src/EZ-Template/drive/drive.cpp                 | 7 +++++++
+ src/EZ-Template/drive/set_pid/set_drive_pid.cpp | 5 +----
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/EZ-Template/drive/drive.cpp b/src/EZ-Template/drive/drive.cpp
+index da0210a..d62ac91 100644
+--- a/src/EZ-Template/drive/drive.cpp
++++ b/src/EZ-Template/drive/drive.cpp
+@@ -334,6 +334,13 @@ void Drive::drive_imu_reset(double new_heading) {
+   imu.set_rotation(IMU_SCALER != 0.0 ? new_heading / IMU_SCALER : new_heading);
+   angle_rad = util::to_rad(new_heading);
+   t_last = -angle_rad;
++
++  // Also the pose odom_theta_get() reports: odom_current.theta is otherwise only refreshed on the next tracking
++  // pass, and every odom motion seeds its angle PID from odom_theta_get()
++  odom_current.theta = new_heading;
++  central_pose.theta = new_heading;
++  l_pose.theta = new_heading;
++  r_pose.theta = new_heading;
+ }
+ double Drive::drive_imu_get() { return imu.get_rotation() * IMU_SCALER; }
+ double Drive::drive_imu_accel_get() { return imu.get_accel().x + imu.get_accel().y; }
+diff --git a/src/EZ-Template/drive/set_pid/set_drive_pid.cpp b/src/EZ-Template/drive/set_pid/set_drive_pid.cpp
+index 86391f1..752d4b1 100644
+--- a/src/EZ-Template/drive/set_pid/set_drive_pid.cpp
++++ b/src/EZ-Template/drive/set_pid/set_drive_pid.cpp
+@@ -51,10 +51,7 @@ void Drive::pid_heading_constants_set(double p, double i, double d, double p_sta
+ }
+ void Drive::drive_angle_set(double angle) {
+   headingPID.target_set(angle);
+-  drive_imu_reset(angle);
+-  central_pose.theta = angle;
+-  l_pose.theta = angle;
+-  r_pose.theta = angle;
++  drive_imu_reset(angle);  // Also sets the pose heading odom_theta_get() reports
+ }
+ void Drive::drive_angle_set(okapi::QAngle p_angle) {
+   double angle = p_angle.convert(okapi::degree);  // Convert okapi unit to degree
+-- 
+2.43.0
+
