@@ -1,0 +1,472 @@
+% ============================================================
+% Q1_Input_MATLAB.m  (FULL REWRITE)
+%
+% What it does:
+% 1) Federal income tax (TY2025, standard deduction only)
+% 2) State income tax (Tax Foundation 2025 workbook, your Sheet1 layout)
+% 3) SNAP (FY2026 simplified)
+% 4) Disposable income = income - total_taxes + SNAP_annual_cash_equivalent
+% 5) Expenditure model (race/age/household_size/income) like your Python
+% 6) Final disposable after necessary expenditure
+%
+% Requirements:
+% - Put taxfoundation_state_2025.xlsx in the same folder
+% - Your file's first sheet name should be "Sheet1"
+% - The table should contain columns like: State, Rates, Brackets, Rates_1, Brackets_1
+% ============================================================
+
+clear; clc;
+
+% -------------------------
+% USER INPUTS
+% -------------------------
+income         = 300000;             % annual gross income
+state          = "Pennsylvania";    % can be "Pennsylvania" or "Pa." or "PA"
+filing_status  = "married_joint";   % "single","married_joint","married_separate","head"
+household_size = 4;                 % integer household size
+race           = "Asian";           % "African American","Asian","White/Other" (stored + used in expenditure)
+age            = 51;                % integer age (stored + used in expenditure)
+include_snap   = true;
+
+xlsx_path = "taxfoundation_state_2025.xlsx";
+
+% -------------------------
+% LOAD STATE TAX TABLE
+% -------------------------
+T = readtable(xlsx_path, "Sheet", "Sheet1", "PreserveVariableNames", true);
+
+% -------------------------
+% RUN MODEL
+% -------------------------
+result = tax_snap_and_disposable_summary( ...
+    income, state, filing_status, household_size, race, age, T, include_snap);
+
+% -------------------------
+% PRINT RESULTS
+% -------------------------
+fprintf("Income: $%.0f\n", result.income);
+fprintf("Taxes: federal=$%.2f, state=$%.2f, total=$%.2f\n", ...
+    result.taxes.federal, result.taxes.state, result.taxes.total);
+
+if ~isempty(result.snap)
+    fprintf("SNAP eligible?: %d\n", result.snap.eligible);
+    fprintf("SNAP monthly benefit: $%.0f\n", result.snap.benefit_monthly);
+    fprintf("SNAP annual (cash-equivalent): $%.2f\n", result.snap_annual_cash_equivalent);
+end
+
+fprintf("Disposable income (income - taxes + SNAP): $%.2f\n", result.disposable_income);
+
+fprintf("Total Necessary Expenditure = %.2f\n", result.total_expenditure);
+fprintf("Total Disposable Income (after necessary expenditure) = %.2f\n", result.disposable_income_after_necessary);
+
+% ============================================================
+% ========================= FUNCTIONS =========================
+% ============================================================
+
+function out = tax_snap_and_disposable_summary( ...
+    income, state, filing_status, household_size, race, age, T, include_snap)
+
+    % Taxes
+    taxes = total_us_income_tax_2025(income, state, filing_status, T);
+
+    % SNAP
+    snap = [];
+    snap_monthly = 0.0;
+    if include_snap
+        snap = snap_monthly_benefit_fy26_48dc(income, household_size, true, true);
+        snap_monthly = snap.benefit_monthly;
+    end
+    snap_annual = snap_monthly * 12.0;
+
+    % Disposable income (your definition)
+    disposable = double(income) - double(taxes.total) + double(snap_annual);
+
+    % Expenditure model (ported from your Python)
+    [total_expenditure, breakdown] = expenditure_model(double(income), string(race), double(age), double(household_size));
+
+    % Final disposable after necessary expenditure
+    disposable_after = double(disposable) - double(total_expenditure);
+
+    % Output struct
+    out = struct();
+    out.income = double(income);
+
+    out.state = string(state);
+    out.filing_status = string(filing_status);
+
+    out.race = string(race);                 % stored + used for expenditure
+    out.age = int32(age);                    % stored + used for expenditure
+    out.household_size = int32(household_size);
+
+    out.taxes = taxes;
+    out.snap = snap;
+    out.snap_annual_cash_equivalent = double(snap_annual);
+
+    out.disposable_income = double(disposable);
+
+    out.expenditure_breakdown = breakdown;
+    out.total_expenditure = double(total_expenditure);
+    out.disposable_income_after_necessary = double(disposable_after);
+end
+
+% -------------------------
+% Expenditure model (your Python logic)
+% -------------------------
+function [total_expenditure, breakdown] = expenditure_model(income, race, age, household_size)
+
+    % Race component
+    expenditure_race = 0;
+    r = lower(strtrim(char(race)));
+
+    % Match your Python categories (plus a couple helpful synonyms)
+    if strcmp(r, lower("African American")) || strcmp(r, "black")
+        expenditure_race = 47622;
+    elseif strcmp(r, lower("Asian"))
+        expenditure_race = 73924;
+    elseif strcmp(r, lower("White/Other")) || strcmp(r, "white") || strcmp(r, "other")
+        expenditure_race = 61982;
+    end
+
+    % Age component
+    A = double(age);
+    expenditure_age = -13670 + 3275*A - 31.9*A*A;
+
+    % Household size component (log)
+    HS = double(household_size);
+    if HS <= 0
+        error("household_size must be >= 1 for log()");
+    end
+    expenditure_household_size = 40647 + 27346*log(HS);
+
+    % Income component
+    I = double(income);
+    expenditure_income = 27680 + 0.341*I;
+
+    % Weighted combination
+    total_expenditure = 0.44591*expenditure_income + ...
+                        0.13727*expenditure_race + ...
+                        0.1892*expenditure_age + ...
+                        0.22762*expenditure_household_size;
+
+    breakdown = struct();
+    breakdown.expenditure_income = expenditure_income;
+    breakdown.expenditure_race = expenditure_race;
+    breakdown.expenditure_age = expenditure_age;
+    breakdown.expenditure_household_size = expenditure_household_size;
+end
+
+% -------------------------
+% Total taxes: federal + state
+% -------------------------
+function out = total_us_income_tax_2025(gross_income, state, filing_status, T)
+    fed = federal_income_tax_2025(gross_income, filing_status);
+    st  = state_income_tax_2025(gross_income, state, filing_status, T);
+
+    out = struct();
+    out.federal = double(fed);
+    out.state   = double(st);
+    out.total   = double(fed + st);
+end
+
+% -------------------------
+% Federal tax (TY2025, std deduction only)
+% -------------------------
+function tax = federal_income_tax_2025(gross_income, filing_status)
+    [brackets, std_ded] = federal_tables_2025(filing_status);
+    taxable = max(0.0, double(gross_income) - double(std_ded));
+    tax = tax_from_brackets(taxable, brackets);
+end
+
+function [brackets, std_ded] = federal_tables_2025(filing_status)
+    fs = lower(strtrim(char(string(filing_status))));
+
+    switch fs
+        case 'single'
+            brackets = [11925 0.10; 48475 0.12; 103350 0.22; 197300 0.24; ...
+                        250525 0.32; 626350 0.35; Inf 0.37];
+            std_ded = 15750;
+
+        case 'married_joint'
+            brackets = [23850 0.10; 96950 0.12; 206700 0.22; 394600 0.24; ...
+                        501050 0.32; 751600 0.35; Inf 0.37];
+            std_ded = 31500;
+
+        case 'married_separate'
+            brackets = [11925 0.10; 48475 0.12; 103350 0.22; 197300 0.24; ...
+                        250525 0.32; 375800 0.35; Inf 0.37];
+            std_ded = 15750;
+
+        case 'head'
+            brackets = [17000 0.10; 64850 0.12; 103350 0.22; 197300 0.24; ...
+                        250500 0.32; 626350 0.35; Inf 0.37];
+            std_ded = 23625;
+
+        otherwise
+            error("Unknown filing_status: %s", fs);
+    end
+end
+
+function tax = tax_from_brackets(taxable_income, brackets)
+    if taxable_income <= 0
+        tax = 0.0;
+        return;
+    end
+
+    tax = 0.0;
+    prev_top = 0.0;
+
+    for i = 1:size(brackets,1)
+        top  = brackets(i,1);
+        rate = brackets(i,2);
+
+        if isinf(top)
+            tax = tax + (taxable_income - prev_top) * rate;
+            break;
+        end
+
+        if taxable_income > top
+            tax = tax + (top - prev_top) * rate;
+            prev_top = top;
+        else
+            tax = tax + (taxable_income - prev_top) * rate;
+            break;
+        end
+    end
+
+    tax = max(0.0, tax);
+end
+
+% -------------------------
+% State tax (Tax Foundation Sheet1 format)
+% -------------------------
+function tax = state_income_tax_2025(gross_income, state, filing_status, T)
+
+    mustHave = ["State","Rates","Brackets","Rates_1","Brackets_1"];
+    have = string(T.Properties.VariableNames);
+    for k = 1:numel(mustHave)
+        if ~ismember(mustHave(k), have)
+            error("Missing expected column '%s'. MATLAB sees: %s", mustHave(k), strjoin(have, ", "));
+        end
+    end
+
+    fs = lower(strtrim(char(string(filing_status))));
+    use_mfj = ismember(fs, {'married_joint','married filing jointly','mfj'});
+
+    if use_mfj
+        rateCol = "Rates_1";
+        topCol  = "Brackets_1";
+    else
+        rateCol = "Rates";
+        topCol  = "Brackets";
+    end
+
+    target = normalize_input_state(state);
+
+    % Find the start row for the state block
+    start_row = NaN;
+    for r = 1:height(T)
+        v = T.State{r};
+        if isBlankCell(v), continue; end
+        if strcmp(normalize_sheet_state_label(v), target)
+            start_row = r;
+            break;
+        end
+    end
+    if isnan(start_row)
+        error("State '%s' not found. Sheet uses abbreviations like 'Pa.'; this code maps common names -> abbrev.", char(string(state)));
+    end
+
+    % Find end row = before next nonblank State cell
+    end_row = height(T);
+    for r = start_row+1:height(T)
+        v = T.State{r};
+        if ~isBlankCell(v)
+            end_row = r - 1;
+            break;
+        end
+    end
+
+    % Extract rates/tops from the state block
+    rates_raw = T.(rateCol)(start_row:end_row);
+    tops_raw  = T.(topCol)(start_row:end_row);
+
+    rates = double(rates_raw(~isnan(rates_raw)))';
+    if isempty(rates)
+        tax = 0.0; % no state income tax or not applicable
+        return;
+    end
+
+    tops = double(tops_raw(~isnan(tops_raw)))';
+    tops = unique(tops, 'stable');
+
+    % Flat tax
+    if numel(rates) == 1
+        tax = double(gross_income) * rates(1);
+        return;
+    end
+
+    % Progressive
+    n = min(numel(tops), numel(rates)-1);
+    if n <= 0
+        error("Could not align brackets (tops=%d, rates=%d).", numel(tops), numel(rates));
+    end
+
+    brackets = zeros(n+1,2);
+    for i = 1:n
+        brackets(i,:) = [tops(i), rates(i)];
+    end
+    brackets(n+1,:) = [Inf, rates(n+1)];
+
+    tax = tax_from_brackets(double(gross_income), brackets);
+end
+
+function key = normalize_sheet_state_label(x)
+    s = lower(strtrim(char(string(x))));
+    s = regexprep(s, '\s*\(.*\)\s*$', ''); % drop trailing footnotes "(a,b,c)"
+    s = strrep(s, '.', '');
+    s = regexprep(s, '\s+', ' ');
+    key = strtrim(s);
+end
+
+function key = normalize_input_state(state)
+    raw = lower(strtrim(char(string(state))));
+
+    % quick two-letter codes (common)
+    if strcmp(raw,"pa"), raw = "pennsylvania"; end
+    if strcmp(raw,"dc"), raw = "district of columbia"; end
+
+    % map full names -> Tax Foundation abbreviations
+    switch raw
+        case "pennsylvania",          mapped = "Pa.";
+        case "alabama",               mapped = "Ala.";
+        case "arizona",               mapped = "Ariz.";
+        case "arkansas",              mapped = "Ark.";
+        case "california",            mapped = "Calif.";
+        case "colorado",              mapped = "Colo.";
+        case "connecticut",           mapped = "Conn.";
+        case "delaware",              mapped = "Del.";
+        case "florida",               mapped = "Fla.";
+        case "georgia",               mapped = "Ga.";
+        case "illinois",              mapped = "Ill.";
+        case "indiana",               mapped = "Ind.";
+        case "kansas",                mapped = "Kan.";
+        case "kentucky",              mapped = "Ky.";
+        case "louisiana",             mapped = "La.";
+        case "maryland",              mapped = "Md.";
+        case "massachusetts",         mapped = "Mass.";
+        case "michigan",              mapped = "Mich.";
+        case "minnesota",             mapped = "Minn.";
+        case "mississippi",           mapped = "Miss.";
+        case "missouri",              mapped = "Mo.";
+        case "montana",               mapped = "Mont.";
+        case "nebraska",              mapped = "Neb.";
+        case "new hampshire",         mapped = "N.H.";
+        case "new jersey",            mapped = "N.J.";
+        case "new mexico",            mapped = "N.M.";
+        case "new york",              mapped = "N.Y.";
+        case "north carolina",        mapped = "N.C.";
+        case "north dakota",          mapped = "N.D.";
+        case "oklahoma",              mapped = "Okla.";
+        case "oregon",                mapped = "Ore.";
+        case "rhode island",          mapped = "R.I.";
+        case "south carolina",        mapped = "S.C.";
+        case "south dakota",          mapped = "S.D.";
+        case "tennessee",             mapped = "Tenn.";
+        case "vermont",               mapped = "Vt.";
+        case "virginia",              mapped = "Va.";
+        case "washington",            mapped = "Wash.";
+        case "west virginia",         mapped = "W. Va.";
+        case "wisconsin",             mapped = "Wis.";
+        case "wyoming",               mapped = "Wyo.";
+        case "district of columbia",  mapped = "D.C.";
+        otherwise
+            mapped = string(state); % already like "Pa." etc.
+    end
+
+    key = normalize_sheet_state_label(mapped);
+end
+
+function tf = isBlankCell(x)
+    if isempty(x)
+        tf = true; return;
+    end
+    if ischar(x)
+        tf = isempty(strtrim(x)); return;
+    end
+    if isstring(x)
+        tf = (isscalar(x) && (ismissing(x) || strlength(strtrim(x))==0)); return;
+    end
+    tf = false;
+end
+
+% -------------------------
+% SNAP (FY2026 simplified)
+% -------------------------
+function out = snap_monthly_benefit_fy26_48dc(annual_gross_income, household_size, use_gross_test, use_net_test)
+    MAX_BASE   = [298 546 785 994 1183 1421 1571 1789];
+    MAX_ADDL   = 218;
+
+    GROSS_BASE = [1696 2292 2888 3483 4079 4675 5271 5867];
+    GROSS_ADDL = 596;
+
+    NET_BASE   = [1305 1763 2221 2680 3138 3596 4055 4513];
+    NET_ADDL   = 459;
+
+    MIN_ALLOT  = 24;
+
+    hh = double(household_size);
+    gross_monthly = double(annual_gross_income) / 12.0;
+
+    gross_limit = snap_lookup(hh, GROSS_BASE, GROSS_ADDL);
+    net_limit   = snap_lookup(hh, NET_BASE,   NET_ADDL);
+
+    std_ded = snap_standard_deduction(hh);
+    est_net_monthly = max(0.0, gross_monthly - double(std_ded));
+
+    eligible = true;
+    if use_gross_test && gross_monthly > gross_limit
+        eligible = false;
+    end
+    if use_net_test && est_net_monthly > net_limit
+        eligible = false;
+    end
+
+    max_allot = snap_lookup(hh, MAX_BASE, MAX_ADDL);
+
+    if ~eligible
+        out = struct("eligible",0, "gross_monthly",gross_monthly, "est_net_monthly",est_net_monthly, ...
+                     "max_allotment",double(max_allot), "benefit_monthly",0.0);
+        return;
+    end
+
+    benefit = floor(double(max_allot) - 0.30 * est_net_monthly);
+    if hh <= 2 && benefit > 0 && benefit < MIN_ALLOT
+        benefit = MIN_ALLOT;
+    end
+    benefit = max(0.0, double(benefit));
+
+    out = struct("eligible",1, "gross_monthly",gross_monthly, "est_net_monthly",est_net_monthly, ...
+                 "max_allotment",double(max_allot), "benefit_monthly",benefit);
+end
+
+function std_ded = snap_standard_deduction(hh)
+    if hh <= 3
+        std_ded = 209;
+    elseif hh == 4
+        std_ded = 223;
+    elseif hh == 5
+        std_ded = 261;
+    else
+        std_ded = 299;
+    end
+end
+
+function val = snap_lookup(hh, base_vec, addl)
+    if hh <= 0
+        val = 0;
+    elseif hh <= 8
+        val = base_vec(hh);
+    else
+        val = base_vec(8) + (hh - 8) * addl;
+    end
+end

@@ -1,0 +1,102 @@
+clear; clc; close all;
+cd("C:\M3\model");
+mean_exp = 60686;
+% Exp ~ Income
+income = readtable("income.csv");
+income_model = fitlm(income, "Exp ~ Income");
+disp(income_model);
+disp(income_model.Coefficients);
+b0 = income_model.Coefficients.Estimate(1);
+b1 = income_model.Coefficients.Estimate(2);
+% Prediction
+income_seq = (7500:7500:250000)';
+new_income = table(income_seq, ...
+    'VariableNames', {'Income'});
+[yfit_inc, yCI_inc] = predict(income_model, new_income(:,{'Income'}), 'Alpha', 0.05);
+pred_income = [new_income table(yfit_inc, yCI_inc(:,1), yCI_inc(:,2), ...
+    'VariableNames', {'fit','lwr','upr'})];
+figure; hold on;
+x = pred_income.Income;
+fill([x; flipud(x)], [pred_income.lwr; flipud(pred_income.upr)], 1, ...
+    'FaceAlpha', 0.2, 'EdgeColor', 'none');
+plot(pred_income.Income, pred_income.fit, 'LineWidth', 1.5);
+scatter(income.Income, income.Exp, 35, 'filled');
+xlabel("Income"); ylabel("Exp");
+title("Exp ~ Income (centered intercept at mean\_exp)");
+grid on; hold off;
+% Exp ~ urban consumer unit size
+urban = readtable("urban consumer size.csv");
+urban_model = fitlm(urban, "Exp ~ UCU");
+disp("Urban model: Exp ~ UCU");
+disp(urban_model);
+% Exp ~ family size
+family = readtable("family size.csv");
+family_model1 = fitlm(family, "Exp ~ FS");
+disp("Family model 1: Exp ~ FS");
+disp(family_model1);
+disp(family_model1.Coefficients);
+family.logFS = log(family.FS);
+family_model2 = fitlm(family, "Exp ~ logFS");
+disp("Family model 2: Exp ~ log(FS)");
+disp(family_model2);
+disp(family_model2.Coefficients);
+% race (Welch tests)
+race = readtable("race.csv");
+race.SD   = race.SE .* sqrt(race.N);
+grp = string(race.Group);
+white = race(grp == "White", :);
+asian = race(grp == "Asian", :);
+black = race(grp == "Black", :);
+disp("Welch tests (two-sided p-values) USING tcdf:");
+res_WA = welch_test_tcdf(white.Mean, white.SD, white.N, asian.Mean, asian.SD, asian.N);
+disp("White vs Asian"); disp(res_WA);
+res_WB = welch_test_tcdf(white.Mean, white.SD, white.N, black.Mean, black.SD, black.N);
+disp("White vs Black"); disp(res_WB);
+res_AB = welch_test_tcdf(asian.Mean, asian.SD, asian.N, black.Mean, black.SD, black.N);
+disp("Asian vs Black"); disp(res_AB);
+% Exp ~ Age + Age^2
+age_clean = readtable("age.csv");
+age_clean.Age2 = age_clean.Age.^2;
+age_model = fitlm(age_clean, "Exp ~ Age + Age2");
+disp("Age model: Exp ~ Age + Age^2 (manual Age2)");
+disp(age_model);
+disp(age_model.Coefficients);
+age_seq = linspace(min(age_clean.Age), max(age_clean.Age), 20)';
+new_age = table(age_seq, age_seq.^2, 'VariableNames', {'Age','Age2'});
+[yfit_age, yCI_age] = predict(age_model, new_age, 'Alpha', 0.05);
+pred_age = [new_age table(yfit_age, yCI_age(:,1), yCI_age(:,2), ...
+    'VariableNames', {'fit','lwr','upr'})];
+figure; hold on;
+x = pred_age.Age;
+fill([x; flipud(x)], [pred_age.lwr; flipud(pred_age.upr)], 1, ...
+    'FaceAlpha', 0.2, 'EdgeColor', 'none');
+plot(pred_age.Age, pred_age.fit, 'LineWidth', 1.5);
+scatter(age_clean.Age, age_clean.Exp, 35, 'filled');
+xlabel("Age"); ylabel("Exp");
+title("Exp ~ Age + Age^2 (manual Age2)");
+grid on; hold off;
+% Scaling / weights of factors
+r_income = (max(income.Exp) - min(income.Exp)) / mean_exp;
+r_race   = (73924 - 47622) / mean_exp;
+r_age    = (max(age_clean.Exp) - min(age_clean.Exp)) / mean_exp;
+r_family = (max(family.Exp) - min(family.Exp)) / mean_exp;
+r_total = r_income + r_race + r_age + r_family;
+w_income = r_income / r_total;
+w_race   = r_race   / r_total;
+w_age    = r_age    / r_total;
+w_family = r_family / r_total;
+weights = table(w_income, w_race, w_age, w_family, ...
+    'VariableNames', {'w_income','w_race','w_age','w_family'});
+disp("Weights (sum should be 1):");
+disp(weights);
+disp("Sum of weights:");
+disp(w_income + w_race +  w_age + w_family);
+function out = welch_test_tcdf(m1, sd1, n1, m2, sd2, n2)
+    se_diff = sqrt(sd1.^2./n1 + sd2.^2./n2);
+    t_stat  = (m1 - m2) ./ se_diff;
+    a = sd1.^2./n1;
+    b = sd2.^2./n2;
+    df = (a + b).^2 ./ ( (a.^2)./(n1 - 1) + (b.^2)./(n2 - 1) );
+    p_value = 2 * tcdf(-abs(t_stat), df);
+    out = struct('t', t_stat, 'df', df, 'p', p_value);
+end

@@ -1,0 +1,113 @@
+% ============================================================
+% Monte Carlo Sensitivity Analysis
+% Income ~ Normal(66935.3, 5238.862)
+% ============================================================
+
+clear; clc; close all;
+
+% -------------------------
+% 1. INITIALIZE FIXED PARAMETERS
+% -------------------------
+% These parameters are kept constant based on your original setup:
+state          = "Pennsylvania";      % [cite: 35]
+filing_status  = "married_joint";     % [cite: 35]
+household_size = 4;                   % [cite: 36]
+race           = "Asian";             % [cite: 37]
+age            = 51;                  % 
+include_snap   = true;                % 
+xlsx_path      = "taxfoundation_state_2025.xlsx"; % 
+
+% Load state tax table once to avoid overhead inside the loop
+T = readtable(xlsx_path, "Sheet", "Sheet1", "PreserveVariableNames", true); % [cite: 39]
+
+% -------------------------
+% 2. MONTE CARLO PARAMETERS
+% -------------------------
+num_trials   = 1000;
+mean_income  = 66935.3;
+std_income   = 5238.862;
+
+% Generate 1000 random incomes from a normal distribution.
+% The max(0, ...) ensures no negative incomes are passed to the model.
+rng('default'); % Set random seed for reproducibility 
+incomes = max(0, mean_income + std_income * randn(num_trials, 1));
+
+% -------------------------
+% 3. PREALLOCATE RESULT ARRAYS
+% -------------------------
+mc_taxes_total       = zeros(num_trials, 1);
+mc_snap_annual       = zeros(num_trials, 1);
+mc_disposable        = zeros(num_trials, 1);
+mc_final_disposable  = zeros(num_trials, 1);
+
+% -------------------------
+% 4. RUN SIMULATION LOOP
+% -------------------------
+fprintf('Running Monte Carlo simulation with %d trials...\n', num_trials);
+for i = 1:num_trials
+    % Run the core model for the current random income [cite: 40]
+    res = tax_snap_and_disposable_summary( ...
+        incomes(i), state, filing_status, household_size, race, age, T, include_snap);
+    
+    % Store the key metrics
+    mc_taxes_total(i)      = res.taxes.total;       % [cite: 41]
+    mc_disposable(i)       = res.disposable_income; % [cite: 43]
+    mc_final_disposable(i) = res.disposable_income_after_necessary; % 
+    
+    if ~isempty(res.snap)
+        mc_snap_annual(i) = res.snap_annual_cash_equivalent; % [cite: 42]
+    end
+end
+fprintf('Simulation complete.\n\n');
+
+% -------------------------
+% 5. DISPLAY SUMMARY STATISTICS
+% -------------------------
+fprintf('--- SUMMARY STATISTICS (1000 TRIALS) ---\n');
+fprintf('Final Disposable Income (After Necessary Expenditure):\n');
+fprintf('  Mean:   $%.2f\n', mean(mc_final_disposable));
+fprintf('  Median: $%.2f\n', median(mc_final_disposable));
+fprintf('  Min:    $%.2f\n', min(mc_final_disposable));
+fprintf('  Max:    $%.2f\n', max(mc_final_disposable));
+fprintf('  StdDev: $%.2f\n', std(mc_final_disposable));
+
+% -------------------------
+% 6. PLOT RESULTS
+% -------------------------
+figure('Name', 'Monte Carlo Analysis Results', 'Position', [100, 100, 900, 600]);
+
+% Subplot 1: Distribution of Generated Incomes
+subplot(2, 2, 1);
+histogram(incomes, 30, 'FaceColor', '#0072BD');
+title('Distribution of Gross Income');
+xlabel('Gross Income ($)');
+ylabel('Frequency');
+grid on;
+
+% Subplot 2: Total Taxes
+subplot(2, 2, 2);
+histogram(mc_taxes_total, 30, 'FaceColor', '#D95319');
+title('Distribution of Total Taxes');
+xlabel('Total Taxes ($)');
+ylabel('Frequency');
+grid on;
+
+% Subplot 3: Disposable Income (Before Expenditure)
+subplot(2, 2, 3);
+histogram(mc_disposable, 30, 'FaceColor', '#EDB120');
+title('Disposable Income (Post-Tax + SNAP)');
+xlabel('Disposable Income ($)');
+ylabel('Frequency');
+grid on;
+
+% Subplot 4: Final Disposable Income (After Expenditure)
+subplot(2, 2, 4);
+histogram(mc_final_disposable, 30, 'FaceColor', '#7E2F8E');
+title('Final Disposable Income');
+xlabel('Remaining Funds ($)');
+ylabel('Frequency');
+grid on;
+
+% Note: Make sure all the functions (tax_snap_and_disposable_summary, 
+% expenditure_model, total_us_income_tax_2025, etc.) are saved at the 
+% bottom of this script or in a location accessible to your MATLAB path.

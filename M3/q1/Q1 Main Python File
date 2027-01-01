@@ -1,0 +1,483 @@
+import os
+import math
+import re
+from typing import Dict, Any, Optional
+
+import numpy as np
+import pandas as pd
+import requests
+
+# ============================================================
+# FEDERAL INCOME TAX — Tax Year 2025 (standard deduction only)
+# ============================================================
+FEDERAL_2025_BRACKETS = {
+    "single": [
+        (11925, 0.10),
+        (48475, 0.12),
+        (103350, 0.22),
+        (197300, 0.24),
+        (250525, 0.32),
+        (626350, 0.35),
+        (None, 0.37),
+    ],
+    "married_joint": [
+        (23850, 0.10),
+        (96950, 0.12),
+        (206700, 0.22),
+        (394600, 0.24),
+        (501050, 0.32),
+        (751600, 0.35),
+        (None, 0.37),
+    ],
+    "married_separate": [
+        (11925, 0.10),
+        (48475, 0.12),
+        (103350, 0.22),
+        (197300, 0.24),
+        (250525, 0.32),
+        (375800, 0.35),
+        (None, 0.37),
+    ],
+    "head": [
+        (17000, 0.10),
+        (64850, 0.12),
+        (103350, 0.22),
+        (197300, 0.24),
+        (250500, 0.32),
+        (626350, 0.35),
+        (None, 0.37),
+    ],
+}
+
+FEDERAL_2025_STD_DEDUCTION = {
+    "single": 15750,
+    "married_joint": 31500,
+    "married_separate": 15750,
+    "head": 23625,
+}
+
+
+def _tax_from_brackets(taxable_income: float, brackets) -> float:
+    """Progressive bracket calc where brackets are (top, rate); top=None means infinity."""
+    if taxable_income <= 0:
+        return 0.0
+    tax = 0.0
+    prev_top = 0.0
+    for top, rate in brackets:
+        if top is None:
+            tax += (taxable_income - prev_top) * rate
+            break
+        if taxable_income > top:
+            tax += (top - prev_top) * rate
+            prev_top = top
+        else:
+            tax += (taxable_income - prev_top) * rate
+            break
+    return float(max(0.0, tax))
+
+
+def federal_income_tax_2025(gross_income: float, filing_status: str = "single") -> float:
+    """
+    Federal income tax estimate (TY2025), using standard deduction; ignores credits.
+    NOTE: Treats gross_income as the base (not true AGI), for simplicity.
+    """
+    fs = filing_status.lower().strip()
+    if fs not in FEDERAL_2025_BRACKETS:
+        raise ValueError(f"Unknown filing_status: {filing_status}")
+    taxable = max(0.0, float(gross_income) - FEDERAL_2025_STD_DEDUCTION[fs])
+    return _tax_from_brackets(taxable, FEDERAL_2025_BRACKETS[fs])
+
+
+# ============================================================
+# STATE INCOME TAX — Tax Foundation Excel (block-based parsing)
+# ============================================================
+TAXFOUNDATION_STATE_2025_XLSX_URL = (
+    "https://taxfoundation.org/wp-content/uploads/2025/02/"
+    "2025-State-Individual-Income-Tax-Rates-and-Brackets-2025.xlsx"
+)
+
+STATE_COL = "Unnamed: 0"
+SINGLE_RATE_COL = "Single Filer"
+SINGLE_TOP_COL = "Unnamed: 3"
+MFJ_RATE_COL = "Married Filing Jointly"
+MFJ_TOP_COL = "Unnamed: 6"
+
+STATE_ALIASES = {
+    # two-letter
+    "al": "Ala.", "ak": "Alaska", "az": "Ariz.", "ar": "Ark.", "ca": "Calif.",
+    "co": "Colo.", "ct": "Conn.", "de": "Del.", "fl": "Fla.", "ga": "Ga.",
+    "hi": "Hawaii", "id": "Idaho", "il": "Ill.", "in": "Ind.", "ia": "Iowa",
+    "ks": "Kan.", "ky": "Ky.", "la": "La.", "me": "Maine", "md": "Md.",
+    "ma": "Mass.", "mi": "Mich.", "mn": "Minn.", "ms": "Miss.", "mo": "Mo.",
+    "mt": "Mont.", "ne": "Neb.", "nv": "Nev.", "nh": "N.H.", "nj": "N.J.",
+    "nm": "N.M.", "ny": "N.Y.", "nc": "N.C.", "nd": "N.D.", "oh": "Ohio",
+    "ok": "Okla.", "or": "Ore.", "pa": "Pa.", "ri": "R.I.", "sc": "S.C.",
+    "sd": "S.D.", "tn": "Tenn.", "tx": "Texas", "ut": "Utah", "vt": "Vt.",
+    "va": "Va.", "wa": "Wash.", "wv": "W. Va.", "wi": "Wis.", "wy": "Wyo.",
+    "dc": "D.C.",
+    # full names
+    "alabama": "Ala.", "alaska": "Alaska", "arizona": "Ariz.", "arkansas": "Ark.",
+    "california": "Calif.", "colorado": "Colo.", "connecticut": "Conn.", "delaware": "Del.",
+    "florida": "Fla.", "georgia": "Ga.", "hawaii": "Hawaii", "idaho": "Idaho",
+    "illinois": "Ill.", "indiana": "Ind.", "iowa": "Iowa", "kansas": "Kan.",
+    "kentucky": "Ky.", "louisiana": "La.", "maine": "Maine", "maryland": "Md.",
+    "massachusetts": "Mass.", "michigan": "Mich.", "minnesota": "Minn.", "mississippi": "Miss.",
+    "missouri": "Mo.", "montana": "Mont.", "nebraska": "Neb.", "nevada": "Nev.",
+    "new hampshire": "N.H.", "new jersey": "N.J.", "new mexico": "N.M.", "new york": "N.Y.",
+    "north carolina": "N.C.", "north dakota": "N.D.", "ohio": "Ohio", "oklahoma": "Okla.",
+    "oregon": "Ore.", "pennsylvania": "Pa.", "rhode island": "R.I.", "south carolina": "S.C.",
+    "south dakota": "S.D.", "tennessee": "Tenn.", "texas": "Texas", "utah": "Utah",
+    "vermont": "Vt.", "virginia": "Va.", "washington": "Wash.", "west virginia": "W. Va.",
+    "wisconsin": "Wis.", "wyoming": "Wyo.", "district of columbia": "D.C.",
+}
+
+
+def _normalize_sheet_state_label(x: str) -> str:
+    s = str(x).strip().lower()
+    s = re.sub(r"\s*\(.*\)\s*$", "", s)  # drop trailing footnotes
+    s = s.replace(".", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _normalize_input_state(state: str) -> str:
+    raw = str(state).strip()
+    raw_low = raw.lower().strip()
+    mapped = STATE_ALIASES.get(raw_low, raw)
+    return _normalize_sheet_state_label(mapped)
+
+
+def load_state_tax_tables(
+    cache_path: str = "taxfoundation_state_2025.xlsx",
+    force_download: bool = False,
+) -> pd.DataFrame:
+    """Downloads (if needed) and loads the Tax Foundation state brackets workbook."""
+    if force_download or (not os.path.exists(cache_path)):
+        r = requests.get(TAXFOUNDATION_STATE_2025_XLSX_URL, timeout=30)
+        r.raise_for_status()
+        with open(cache_path, "wb") as f:
+            f.write(r.content)
+    return pd.read_excel(cache_path)
+
+
+def _find_state_start_index(df_state: pd.DataFrame, state: str) -> int:
+    if STATE_COL not in df_state.columns:
+        raise KeyError(
+            f"Expected column '{STATE_COL}' in state tax sheet. Found: {list(df_state.columns)}"
+        )
+
+    target = _normalize_input_state(state)
+
+    labeled = df_state[df_state[STATE_COL].notna()].copy()
+    labeled["_key"] = labeled[STATE_COL].apply(_normalize_sheet_state_label)
+
+    hits = labeled.index[labeled["_key"] == target].tolist()
+    if not hits:
+        examples = sorted(labeled["_key"].unique())[:30]
+        raise ValueError(f"State '{state}' not found in sheet. Example keys: {examples}")
+    return hits[0]
+
+
+def _get_state_block(df_state: pd.DataFrame, state: str) -> pd.DataFrame:
+    """Returns the contiguous block of rows belonging to the given state."""
+    start = _find_state_start_index(df_state, state)
+    after = df_state.loc[start + 1 :, STATE_COL]
+    next_starts = after[after.notna()].index.tolist()
+    end = next_starts[0] if next_starts else len(df_state)
+    return df_state.loc[start : end - 1].copy()
+
+
+def _coerce_rates(series: pd.Series) -> list[float]:
+    """Parse rates like 0.05, 5, '5%', 'None'."""
+    out: list[float] = []
+    for v in series.tolist():
+        if pd.isna(v):
+            continue
+        if isinstance(v, (int, float, np.integer, np.floating)):
+            x = float(v)
+            if x > 1.0:
+                x = x / 100.0
+            if 0 <= x <= 1:
+                out.append(x)
+            continue
+        if isinstance(v, str):
+            s = v.strip().lower()
+            if s in {"none", "no", "n/a", "na"}:
+                return []  # no income tax
+            if "%" in s:
+                s = s.replace("%", "").replace(",", "").strip()
+                try:
+                    out.append(float(s) / 100.0)
+                except Exception:
+                    pass
+            else:
+                try:
+                    x = float(s)
+                    if x > 1.0:
+                        x = x / 100.0
+                    if 0 <= x <= 1:
+                        out.append(x)
+                except Exception:
+                    pass
+    return out
+
+
+def _coerce_tops(series: pd.Series) -> list[float]:
+    """Parse bracket tops (numbers)."""
+    tops = pd.to_numeric(series, errors="coerce").dropna().tolist()
+    tops = [float(x) for x in tops if 0 < float(x) < 10_000_000]
+    out = []
+    seen = set()
+    for t in tops:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def state_income_tax_2025(
+    gross_income: float,
+    state: str,
+    df_state: pd.DataFrame,
+    filing_status: str = "single",
+) -> float:
+    """
+    Bracket-based estimate from the Tax Foundation table.
+
+    IMPORTANT LIMITATION: uses gross_income as taxable base (no state deductions/credits).
+    """
+    block = _get_state_block(df_state, state)
+
+    fs = filing_status.lower().strip()
+    use_mfj = fs in {"married_joint", "married filing jointly", "mfj"}
+
+    rate_col = MFJ_RATE_COL if use_mfj else SINGLE_RATE_COL
+    top_col = MFJ_TOP_COL if use_mfj else SINGLE_TOP_COL
+
+    if rate_col not in block.columns or top_col not in block.columns:
+        raise KeyError(
+            f"Missing expected columns for parsing: rate_col='{rate_col}', top_col='{top_col}'"
+        )
+
+    rates = _coerce_rates(block[rate_col])
+    if len(rates) == 0:
+        return 0.0
+
+    tops = _coerce_tops(block[top_col])
+
+    # Flat tax
+    if len(rates) == 1:
+        return float(gross_income) * float(rates[0])
+
+    # Progressive
+    n = min(len(tops), len(rates) - 1)
+    if n <= 0:
+        raise ValueError(
+            f"Could not align brackets for state='{state}' (tops={len(tops)}, rates={len(rates)})."
+        )
+
+    brackets = [(tops[i], rates[i]) for i in range(n)]
+    brackets.append((None, rates[n]))
+    return _tax_from_brackets(float(gross_income), brackets)
+
+
+def total_us_income_tax_2025(
+    gross_income: float,
+    state: str,
+    filing_status: str = "single",
+    df_state: Optional[pd.DataFrame] = None,
+) -> Dict[str, float]:
+    """Returns a breakdown: federal, state, total."""
+    fed = federal_income_tax_2025(gross_income, filing_status=filing_status)
+    if df_state is None:
+        df_state = load_state_tax_tables()
+    st = state_income_tax_2025(gross_income, state, df_state, filing_status=filing_status)
+    return {"federal": float(fed), "state": float(st), "total": float(fed + st)}
+
+
+# ============================================================
+# SNAP — simplified estimator (FY2026, 48 states & DC)
+# ============================================================
+SNAP_MAX_ALLOT_48DC_FY26 = {1: 298, 2: 546, 3: 785, 4: 994, 5: 1183, 6: 1421, 7: 1571, 8: 1789}
+SNAP_MAX_ALLOT_ADDL_PERSON_FY26 = 218
+
+SNAP_GROSS_LIMIT_48DC_FY26 = {1: 1696, 2: 2292, 3: 2888, 4: 3483, 5: 4079, 6: 4675, 7: 5271, 8: 5867}
+SNAP_GROSS_LIMIT_ADDL_PERSON_FY26 = 596
+
+SNAP_NET_LIMIT_48DC_FY26 = {1: 1305, 2: 1763, 3: 2221, 4: 2680, 5: 3138, 6: 3596, 7: 4055, 8: 4513}
+SNAP_NET_LIMIT_ADDL_PERSON_FY26 = 459
+
+SNAP_MIN_ALLOT_48DC_FY26 = 24
+
+
+def snap_standard_deduction_fy26_48dc(hh_size: int) -> int:
+    """FY2026 standard deduction (48 states & DC): 1–3=209, 4=223, 5=261, 6+=299."""
+    if hh_size <= 3:
+        return 209
+    if hh_size == 4:
+        return 223
+    if hh_size == 5:
+        return 261
+    return 299
+
+
+def _snap_table_lookup(size: int, base: dict, addl: int) -> int:
+    if size <= 0:
+        return 0
+    if size <= 8:
+        return int(base[size])
+    return int(base[8] + (size - 8) * addl)
+
+
+def snap_monthly_benefit_fy26_48dc(
+    *,
+    annual_gross_income: float,
+    household_size: int,
+    use_gross_test: bool = True,
+    use_net_test: bool = True,
+) -> Dict[str, float]:
+    hh = int(household_size)
+    gross_monthly = float(annual_gross_income) / 12.0
+
+    gross_limit = _snap_table_lookup(hh, SNAP_GROSS_LIMIT_48DC_FY26, SNAP_GROSS_LIMIT_ADDL_PERSON_FY26)
+    net_limit = _snap_table_lookup(hh, SNAP_NET_LIMIT_48DC_FY26, SNAP_NET_LIMIT_ADDL_PERSON_FY26)
+
+    std_ded = snap_standard_deduction_fy26_48dc(hh)
+    est_net_monthly = max(0.0, gross_monthly - float(std_ded))
+
+    eligible = True
+    if use_gross_test and gross_monthly > gross_limit:
+        eligible = False
+    if use_net_test and est_net_monthly > net_limit:
+        eligible = False
+
+    max_allot = _snap_table_lookup(hh, SNAP_MAX_ALLOT_48DC_FY26, SNAP_MAX_ALLOT_ADDL_PERSON_FY26)
+
+    if not eligible:
+        return {
+            "eligible": 0.0,
+            "gross_monthly": gross_monthly,
+            "est_net_monthly": est_net_monthly,
+            "max_allotment": float(max_allot),
+            "benefit_monthly": 0.0,
+        }
+
+    benefit = float(max_allot) - 0.30 * est_net_monthly
+    benefit = math.floor(benefit)
+    if hh <= 2 and 0 < benefit < SNAP_MIN_ALLOT_48DC_FY26:
+        benefit = SNAP_MIN_ALLOT_48DC_FY26
+    benefit = max(0.0, float(benefit))
+
+    return {
+        "eligible": 1.0,
+        "gross_monthly": gross_monthly,
+        "est_net_monthly": est_net_monthly,
+        "max_allotment": float(max_allot),
+        "benefit_monthly": benefit,
+    }
+
+
+# ============================================================
+# One-stop helper: taxes + SNAP + disposable income
+# ============================================================
+def tax_snap_and_disposable_summary(
+    *,
+    income: float,
+    state: str,
+    filing_status: str,
+    household_size: int,
+    race: str,
+    age: int,  # <-- added
+    df_state: Optional[pd.DataFrame] = None,
+    include_snap: bool = True,
+) -> Dict[str, Any]:
+    """
+    Returns:
+      - tax breakdown (federal/state/total)
+      - SNAP details (optional)
+      - disposable income (income - taxes + SNAP_as_cash_equivalent)
+      - race (stored but not used)
+      - age (stored but not used)
+    """
+
+    taxes = total_us_income_tax_2025(
+        gross_income=float(income),
+        state=str(state),
+        filing_status=str(filing_status),
+        df_state=df_state,
+    )
+
+    snap = None
+    snap_monthly = 0.0
+    if include_snap:
+        snap = snap_monthly_benefit_fy26_48dc(
+            annual_gross_income=float(income),
+            household_size=int(household_size),
+        )
+        snap_monthly = float(snap["benefit_monthly"])
+
+    snap_annual = snap_monthly * 12.0
+    disposable = float(income) - float(taxes["total"]) + float(snap_annual)
+
+    return {
+        "income": float(income),
+        "race": str(race),
+        "age": int(age),
+        "household_size": int(household_size),  # <-- ADD THIS LINE
+        "taxes": taxes,
+        "snap": snap,
+        "snap_annual_cash_equivalent": float(snap_annual),
+        "disposable_income": float(disposable),
+    }
+
+
+# ============================================================
+# Example usage
+# ============================================================
+if __name__ == "__main__":
+    df_state = load_state_tax_tables(cache_path="taxfoundation_state_2025.xlsx", force_download=False)
+
+    result = tax_snap_and_disposable_summary(
+        income=300000,
+        state="Pennsylvania",
+        filing_status="married_joint",
+        household_size=4,
+        race="Asian",
+        age=51,
+        df_state=df_state,
+        include_snap=True,
+    )
+
+    print("Income:", f"${result['income']:,.0f}")
+    print("Taxes:", {k: f"${v:,.2f}" for k, v in result["taxes"].items()})
+
+    if result["snap"] is not None:
+        print("SNAP eligible?:", bool(result["snap"]["eligible"]))
+        print("SNAP monthly benefit:", f"${result['snap']['benefit_monthly']:,.0f}")
+        print("SNAP annual (cash-equivalent):", f"${result['snap_annual_cash_equivalent']:,.2f}")
+
+    print("Disposable income (income - taxes + SNAP):", f"${result['disposable_income']:,.2f}")
+    
+    expenditure_race = 0
+    if result["race"] == "African American":
+        expenditure_race = 47622
+    if result["race"] == "Asian":
+        expenditure_race = 73924
+    if result["race"] == "White/Other":
+        expenditure_race = 61982
+
+    expenditure_age = -13670 + 3275*(result["age"]) - 31.9*(result["age"])*(result["age"])
+
+    expenditure_household_size = 40647 + 27346*math.log(result["household_size"])
+
+    expenditure_income = 27680 + 0.341*(result["income"])
+
+    total_expenditure = 0.44591*expenditure_income + 0.13727*expenditure_race + 0.1892*expenditure_age + 0.22762*expenditure_household_size
+
+    print("Total Necessary Expenditure = ", total_expenditure)
+
+    print("Total Disposable Income = ", result["disposable_income"] - total_expenditure)
+
+                                                  
+    
+    

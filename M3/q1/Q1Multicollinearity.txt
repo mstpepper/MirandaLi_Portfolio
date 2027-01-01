@@ -1,0 +1,60 @@
+%% Multicollinearity_Diagnostic_v2.m
+clear; clc;
+
+% 1. Create a representative sample dataset
+n = 1000; 
+sample_income = linspace(20000, 500000, n)';
+sample_age = randi([18, 85], n, 1);
+sample_hh_size = randi([1, 6], n, 1);
+
+% Fix for the Error: Use randsample for categorical strings
+race_categories = {'Black', 'Asian', 'White'};
+sample_race_str = randsample(race_categories, n, true)';
+sample_race = categorical(sample_race_str);
+
+% Convert Race to dummy variables (One-Hot Encoding)
+race_dummies = dummyvar(sample_race); 
+% Drop the last column to avoid the "Dummy Variable Trap"
+race_dummies = race_dummies(:, 1:end-1); 
+
+% 2. Address Structural Multicollinearity (Mean Centering)
+% Centering Age reduces the correlation between Age and Age^2
+mean_age = mean(sample_age);
+centered_age = sample_age - mean_age;
+age_sq_centered = centered_age.^2;
+
+% 3. Assemble the Design Matrix (X)
+X = [sample_income, ...
+     centered_age, ...
+     age_sq_centered, ... 
+     log(sample_hh_size), ...
+     race_dummies];
+
+colNames = {'Income', 'Age_Centered', 'Age_Sq_Centered', 'Log_HH_Size', 'Race_D1', 'Race_D2'};
+
+% 4. Calculate Correlation Matrix
+corr_matrix = corr(X);
+fprintf('--- Correlation Matrix ---\n');
+disp(array2table(corr_matrix, 'VariableNames', colNames, 'RowNames', colNames));
+
+% 5. Calculate Variance Inflation Factor (VIF)
+vif_values = zeros(size(X, 2), 1);
+for i = 1:size(X, 2)
+    y_temp = X(:, i);
+    X_temp = X;
+    X_temp(:, i) = []; 
+    
+    % Fit linear model to find R^2 of one predictor against others
+    mdl = fitlm(X_temp, y_temp);
+    vif_values(i) = 1 / (1 - mdl.Rsquared.Ordinary);
+end
+
+% 6. Display VIF Table
+vif_table = table(colNames', vif_values, 'VariableNames', {'Predictor', 'VIF'});
+fprintf('\n--- Variance Inflation Factor (VIF) Results ---\n');
+disp(vif_table);
+
+% 7. Visualization
+figure;
+heatmap(colNames, colNames, corr_matrix);
+title('Predictor Correlation Heatmap (Centered)');
